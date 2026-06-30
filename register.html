@@ -1,0 +1,266 @@
+"""
+routes.py
+---------
+Berisi semua route (URL endpoint) aplikasi, dikelompokkan dalam satu Blueprint
+bernama 'main'. Tanggung jawab file ini:
+- Menangani request GET/POST.
+- Melakukan validasi input dari form.
+- Memanggil Model (User, Buku) untuk berinteraksi dengan database.
+- Mengirim flash message sebagai feedback ke user.
+"""
+
+from flask import Blueprint, render_template, request, redirect, url_for, flash
+from flask_login import login_user, logout_user, login_required, current_user
+
+from models import db, User, Buku
+
+# Semua route didaftarkan ke dalam satu Blueprint agar app.py tetap ringkas
+main_bp = Blueprint("main", __name__)
+
+
+# =========================================================
+#  ROUTE UMUM
+# =========================================================
+@main_bp.route("/")
+def index():
+    """Halaman root: arahkan ke dashboard jika sudah login, jika belum ke login."""
+    if current_user.is_authenticated:
+        return redirect(url_for("main.dashboard"))
+    return redirect(url_for("main.login"))
+
+
+# =========================================================
+#  AUTHENTICATION: REGISTER, LOGIN, LOGOUT
+# =========================================================
+@main_bp.route("/register", methods=["GET", "POST"])
+def register():
+    """Pendaftaran user baru. Password di-hash sebelum disimpan ke database."""
+    if current_user.is_authenticated:
+        return redirect(url_for("main.dashboard"))
+
+    if request.method == "POST":
+        nama = request.form.get("nama", "").strip()
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "").strip()
+        konfirmasi_password = request.form.get("konfirmasi_password", "").strip()
+
+        # ----- VALIDASI SERVER-SIDE -----
+        if not nama or not username or not password or not konfirmasi_password:
+            flash("Semua field wajib diisi.", "danger")
+            return redirect(url_for("main.register"))
+
+        if password != konfirmasi_password:
+            flash("Password dan konfirmasi password tidak sama.", "danger")
+            return redirect(url_for("main.register"))
+
+        if len(password) < 6:
+            flash("Password minimal 6 karakter.", "danger")
+            return redirect(url_for("main.register"))
+
+        # Cek duplikasi username
+        user_ada = User.query.filter_by(username=username).first()
+        if user_ada:
+            flash("Username sudah digunakan, silakan pilih username lain.", "danger")
+            return redirect(url_for("main.register"))
+
+        # ----- PROSES SIMPAN DATA (OOP: instansiasi object User) -----
+        user_baru = User(nama=nama, username=username)
+        user_baru.set_password(password)  # hashing dilakukan di dalam method Class User
+
+        db.session.add(user_baru)
+        db.session.commit()
+
+        flash("Registrasi berhasil! Silakan login dengan akun baru Anda.", "success")
+        return redirect(url_for("main.login"))
+
+    return render_template("auth/register.html")
+
+
+@main_bp.route("/login", methods=["GET", "POST"])
+def login():
+    """Login user. Mencocokkan password menggunakan method check_password() pada Class User."""
+    if current_user.is_authenticated:
+        return redirect(url_for("main.dashboard"))
+
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "").strip()
+
+        if not username or not password:
+            flash("Username dan password wajib diisi.", "danger")
+            return redirect(url_for("main.login"))
+
+        user = User.query.filter_by(username=username).first()
+
+        # Validasi keberadaan user & kecocokan password
+        if user is None or not user.check_password(password):
+            flash("Username atau password salah.", "danger")
+            return redirect(url_for("main.login"))
+
+        login_user(user)
+        flash(f"Selamat datang kembali, {user.nama}!", "success")
+        return redirect(url_for("main.dashboard"))
+
+    return render_template("auth/login.html")
+
+
+@main_bp.route("/logout")
+@login_required
+def logout():
+    """Mengakhiri session login user."""
+    logout_user()
+    flash("Anda telah logout.", "success")
+    return redirect(url_for("main.login"))
+
+
+# =========================================================
+#  DASHBOARD
+# =========================================================
+@main_bp.route("/dashboard")
+@login_required
+def dashboard():
+    """
+    Halaman utama setelah login.
+    Menampilkan statistik sederhana: total buku & total anggota (user terdaftar).
+    """
+    total_buku = Buku.query.count()
+    total_anggota = User.query.count()
+    total_stok = db.session.query(db.func.sum(Buku.stok)).scalar() or 0
+
+    return render_template(
+        "dashboard.html",
+        total_buku=total_buku,
+        total_anggota=total_anggota,
+        total_stok=total_stok,
+    )
+
+
+# =========================================================
+#  CRUD BUKU
+# =========================================================
+@main_bp.route("/buku")
+@login_required
+def buku_index():
+    """Menampilkan seluruh data buku dalam bentuk tabel."""
+    daftar_buku = Buku.query.order_by(Buku.id.desc()).all()
+    return render_template("buku/index.html", daftar_buku=daftar_buku)
+
+
+def _validasi_form_buku(judul, penulis, penerbit, tahun_terbit, isbn, stok, buku_id_sekarang=None):
+    """
+    Helper function untuk validasi form Buku (dipakai bersama oleh tambah & edit)
+    agar tidak terjadi duplikasi kode (DRY principle).
+
+    Mengembalikan tuple (is_valid: bool, pesan_error: str)
+    """
+    # 1. Validasi field wajib diisi
+    if not judul or not penulis or not penerbit or not tahun_terbit or not isbn or not stok:
+        return False, "Semua field wajib diisi."
+
+    # 2. Validasi tipe data harus integer untuk tahun_terbit dan stok
+    try:
+        tahun_terbit_int = int(tahun_terbit)
+        stok_int = int(stok)
+    except ValueError:
+        return False, "Tahun terbit dan stok harus berupa angka (integer)."
+
+    if tahun_terbit_int < 1000 or tahun_terbit_int > 9999:
+        return False, "Tahun terbit harus berupa tahun yang valid (4 digit)."
+
+    if stok_int < 0:
+        return False, "Stok tidak boleh bernilai negatif."
+
+    # 3. Validasi duplikasi ISBN
+    query_isbn = Buku.query.filter_by(isbn=isbn)
+    if buku_id_sekarang is not None:
+        # Saat edit, ISBN milik buku itu sendiri tidak dianggap duplikat
+        query_isbn = query_isbn.filter(Buku.id != buku_id_sekarang)
+    if query_isbn.first():
+        return False, "ISBN tersebut sudah terdaftar pada buku lain."
+
+    return True, ""
+
+
+@main_bp.route("/buku/tambah", methods=["GET", "POST"])
+@login_required
+def buku_tambah():
+    """Menambahkan data buku baru ke database."""
+    if request.method == "POST":
+        judul = request.form.get("judul", "").strip()
+        penulis = request.form.get("penulis", "").strip()
+        penerbit = request.form.get("penerbit", "").strip()
+        tahun_terbit = request.form.get("tahun_terbit", "").strip()
+        isbn = request.form.get("isbn", "").strip()
+        stok = request.form.get("stok", "").strip()
+
+        valid, pesan_error = _validasi_form_buku(judul, penulis, penerbit, tahun_terbit, isbn, stok)
+        if not valid:
+            flash(pesan_error, "danger")
+            # Kembalikan input user supaya tidak perlu mengetik ulang dari awal
+            return render_template("buku/tambah.html", form_data=request.form)
+
+        buku_baru = Buku(
+            judul=judul,
+            penulis=penulis,
+            penerbit=penerbit,
+            tahun_terbit=int(tahun_terbit),
+            isbn=isbn,
+            stok=int(stok),
+        )
+        db.session.add(buku_baru)
+        db.session.commit()
+
+        flash(f"Buku '{buku_baru.judul}' berhasil ditambahkan.", "success")
+        return redirect(url_for("main.buku_index"))
+
+    return render_template("buku/tambah.html", form_data={})
+
+
+@main_bp.route("/buku/edit/<int:buku_id>", methods=["GET", "POST"])
+@login_required
+def buku_edit(buku_id):
+    """Mengubah data buku yang sudah ada berdasarkan ID."""
+    buku = Buku.query.get_or_404(buku_id)
+
+    if request.method == "POST":
+        judul = request.form.get("judul", "").strip()
+        penulis = request.form.get("penulis", "").strip()
+        penerbit = request.form.get("penerbit", "").strip()
+        tahun_terbit = request.form.get("tahun_terbit", "").strip()
+        isbn = request.form.get("isbn", "").strip()
+        stok = request.form.get("stok", "").strip()
+
+        valid, pesan_error = _validasi_form_buku(
+            judul, penulis, penerbit, tahun_terbit, isbn, stok, buku_id_sekarang=buku.id
+        )
+        if not valid:
+            flash(pesan_error, "danger")
+            return render_template("buku/edit.html", buku=buku)
+
+        # Update atribut object (OOP: memodifikasi state object secara langsung)
+        buku.judul = judul
+        buku.penulis = penulis
+        buku.penerbit = penerbit
+        buku.tahun_terbit = int(tahun_terbit)
+        buku.isbn = isbn
+        buku.stok = int(stok)
+
+        db.session.commit()
+        flash(f"Buku '{buku.judul}' berhasil diperbarui.", "success")
+        return redirect(url_for("main.buku_index"))
+
+    return render_template("buku/edit.html", buku=buku)
+
+
+@main_bp.route("/buku/hapus/<int:buku_id>", methods=["POST"])
+@login_required
+def buku_hapus(buku_id):
+    """Menghapus data buku berdasarkan ID."""
+    buku = Buku.query.get_or_404(buku_id)
+    judul_buku = buku.judul
+
+    db.session.delete(buku)
+    db.session.commit()
+
+    flash(f"Buku '{judul_buku}' berhasil dihapus.", "success")
+    return redirect(url_for("main.buku_index"))
